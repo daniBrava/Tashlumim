@@ -4,5 +4,5 @@
     "strict": true, "lib": ["ES2021", "DOM", "DOM.Iterable", "WebWorker"],
     "types": ["node"], "noEmit": true, "skipLibCheck": true
   },
-  "include": ["src", "tests"]
+  "include": ["src", "tests", "worker"]
 }

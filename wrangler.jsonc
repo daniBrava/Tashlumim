@@ -2,6 +2,10 @@
   // Must match the Worker's name in the Cloudflare dashboard, or the build fails.
   "name": "snowy-queen-2bd3",
   "compatibility_date": "2026-06-01",
-  // Static assets only: index.html + sw.js + manifest + icons, built into ./dist by `npm run build`.
-  "assets": { "directory": "./dist" }
+  // A small API (worker/index.ts) that reads Notion with a server-side token; everything else is static.
+  "main": "worker/index.ts",
+  // Static app built into ./dist by `npm run build`. /api/* always goes to the Worker code.
+  "assets": { "directory": "./dist", "binding": "ASSETS", "run_worker_first": ["/api/*"] },
+  // Secrets (set in the dashboard, never in this file): NOTION_TOKEN, APP_CODE
+  "observability": { "enabled": true }
 }

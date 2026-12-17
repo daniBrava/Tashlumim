@@ -1,7 +1,7 @@
 {
-  "name": "קבועים · תשלומים קבועים",
-  "short_name": "קבועים",
-  "description": "כל התשלומים הקבועים במקום אחד: עלות חודשית, חיובים צפויים ותזכורות.",
+  "name": "החתונה שלנו",
+  "short_name": "החתונה",
+  "description": "איפה אנחנו עומדים בהכנות לחתונה: התקדמות, משימות וספקים, ישר מנושן.",
   "lang": "he",
   "dir": "rtl",
   "id": "/",
@@ -9,8 +9,8 @@
   "scope": "/",
   "display": "standalone",
   "orientation": "portrait",
-  "background_color": "#F4ECDD",
-  "theme_color": "#F4ECDD",
+  "background_color": "#F6EFE6",
+  "theme_color": "#F6EFE6",
   "icons": [
     { "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
     { "src": "/icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },

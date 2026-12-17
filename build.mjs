@@ -1,4 +1,4 @@
-// Builds dist/: one self-contained index.html (CSS + JS inlined, so caching "/" is enough offline),
+// Builds dist/ (static part; the API lives in worker/index.ts): one self-contained index.html (CSS + JS inlined, so caching "/" is enough offline),
 // sw.js, manifest, icons and version.json carrying the build id.
 import { build } from 'esbuild';
 import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';

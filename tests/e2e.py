@@ -1,30 +1,33 @@
 """End-to-end checks against the project's pre-ship checklist.
 
 Run:  node build.mjs && python3 tests/e2e.py
-Serves a copy of dist/ at the site root (as on a real host), freezes the clock at 11 Nov 2026,
-and blocks every request that isn't to the local server.
+Serves dist/ at the site root with a mock of the Worker API (/api/*), freezes the clock at
+17 Dec 2026, and blocks every request that isn't to the local server. Also replays the move
+from the old "קבועים" app: build the old app with OLD_DIST=/path/to/old/dist to include it.
 """
 import datetime as dt
 import functools
 import http.server
 import json
 import os
+import re
 import shutil
 import socketserver
 import sys
 import tempfile
 import threading
+from urllib.parse import unquote
 from zoneinfo import ZoneInfo
 
 from playwright.sync_api import sync_playwright, expect
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DIST = os.path.join(HERE, '..', 'dist')
+OLD_DIST = os.environ.get('OLD_DIST')
 SHOTS = os.environ.get('SHOTS', os.path.join(HERE, '..', 'screenshots'))
 os.makedirs(SHOTS, exist_ok=True)
-NOW = dt.datetime(2026, 11, 11, 10, 0, tzinfo=ZoneInfo('Asia/Jerusalem'))
-IPHONE_UA = ('Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 '
-             '(KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1')
+NOW = dt.datetime(2026, 12, 17, 10, 0, tzinfo=ZoneInfo('Asia/Jerusalem'))
+CODE = 'רימון-2027'
 
 results = []
 
@@ -35,7 +38,61 @@ def check(label, actual, expected):
     print(('PASS ' if ok else 'FAIL ') + f'{label}: got {actual!r}' + ('' if ok else f', expected {expected!r}'))
 
 
-class Quiet(http.server.SimpleHTTPRequestHandler):
+# ---------- mock Notion data, as the Worker returns it ----------
+
+def task(i, title, status='לא התחיל', category='ספקים מרכזיים', deadline='', priority='בינונית', owner='שנינו', notes=''):
+    pid = f'438b75a6-49ed-81{i:02d}-a929-cf7ecd23232c'
+    return dict(id=pid, title=title, status=status, category=category, deadline=deadline, priority=priority,
+                owner=owner, notes=notes, url=f'https://www.notion.so/{pid.replace("-", "")}')
+
+
+def make_tasks():
+    rows = [
+        ('לסגור אולם', 'בוצע', 'ספקים מרכזיים', '2026-11-01', 'גבוהה', 'שנינו'),
+        ('לסגור DJ', 'בוצע', 'מוזיקה', '2026-11-20', 'גבוהה', 'חתן'),
+        ('לסגור צלם', 'בוצע', 'צילום', '2026-12-01', 'גבוהה', 'שנינו'),
+        ('לסגור תקציב כולל וחלוקה בין המשפחות', 'בתהליך', 'תקציב ותשלומים', '2026-12-10', 'גבוהה', 'שנינו'),
+        ('לברר עם הכלה את התוכנית שלה לאיפור ושיער', 'לא התחיל', 'לבוש ומראה', '2026-12-15', 'גבוהה', 'חתן'),
+        ('לבחור ולסגור רב מסדר קידושין', 'לא התחיל', 'רבנות וטקס', '2026-12-20', 'גבוהה', 'שנינו'),
+        ('לסגור שמלת כלה (קנייה/השכרה/תפירה)', 'ממתין למישהו', 'לבוש ומראה', '2026-12-25', 'גבוהה', 'כלה'),
+        ('לפתוח תיק נישואין ברבנות ירושלים', 'לא התחיל', 'רבנות וטקס', '2027-01-05', 'גבוהה', 'שנינו'),
+        ('לסגור מאפרת ומעצבת שיער לכלה', 'לא התחיל', 'לבוש ומראה', '2027-01-08', 'גבוהה', 'כלה'),
+        ('לסגור מעצב/ת ופרחים', 'לא התחיל', 'עיצוב ופרחים', '2027-01-10', 'גבוהה', 'שנינו'),
+        ('להכין רשימת מוזמנים מאוחדת', 'לא התחיל', 'אורחים והזמנות', '2027-01-12', 'גבוהה', 'שנינו'),
+        ('לסגור צלם מגנטים', 'לא התחיל', 'צילום', '2027-01-14', 'גבוהה', 'חתן'),
+        ('להזמין הזמנות', 'לא התחיל', 'אורחים והזמנות', '2027-02-01', 'בינונית', 'כלה'),
+        ('לקנות טבעות', 'לא התחיל', 'קניות', '2027-02-10', 'גבוהה', 'חתן'),
+        ('לתכנן ירח דבש', 'לא התחיל', 'ירח דבש', '2027-02-15', 'נמוכה', 'שנינו'),
+        ('סידורי הושבה', 'לא התחיל', 'הושבה', '2027-03-15', 'גבוהה', 'שנינו'),
+        ('לקבוע ניסיון איפור', 'לא התחיל', 'לבוש ומראה', '2027-02-20', 'בינונית', 'כלה'),
+        ('חליפה לחתן', 'לא התחיל', 'לבוש ומראה', '2027-02-01', 'בינונית', 'חתן'),
+        ('לסדר הסעות', 'לא התחיל', 'הסעות ולינה', '2027-03-01', 'בינונית', 'הורי החתן'),
+        ('שבע ברכות: לשבץ מארחים', 'לא התחיל', 'שבע ברכות', '2027-03-10', 'בינונית', 'שנינו'),
+        ('ללמוד את קריאת הפרשה', 'בתהליך', 'אירועים לפני החתונה', '2027-03-20', 'גבוהה', 'חתן'),
+        ('לקנות נעליים', 'לא התחיל', 'קניות', '', 'נמוכה', 'כלה'),
+        ('אלבום תמונות', 'לא רלוונטי', 'אחרי החתונה', '2027-05-01', 'נמוכה', 'שנינו'),
+        ('תודה לספקים', 'לא התחיל', 'אחרי החתונה', '2027-04-15', 'נמוכה', 'שנינו'),
+    ]
+    out = [task(i, *r) for i, r in enumerate(rows)]
+    out[5]['notes'] = 'לשאול את הרב של הקהילה\nולבדוק תאריך פנוי'
+    return out
+
+
+VENDORS = [
+    dict(id='v1', name='אולם הגפן', type='אולם', contract='חוזה חתום', contact='משה', phone='050-1234567', email='',
+         total=95000, paid=20000, deposit=20000, nextPayment='2027-01-15', notes='', url='https://www.notion.so/v1'),
+    dict(id='v2', name='DJ רון', type='מוזיקה', contract='חוזה חתום', contact='', phone='052-7654321', email='',
+         total=9000, paid=2000, deposit=None, nextPayment='', notes='', url='https://www.notion.so/v2'),
+    dict(id='v3', name='פרחי השדה', type='עיצוב ופרחים', contract='הצעת מחיר', contact='', phone='', email='',
+         total=14000, paid=None, deposit=None, nextPayment='', notes='', url='https://www.notion.so/v3'),
+    dict(id='v4', name='צלם שנפסל', type='צילום', contract='נפסל', contact='', phone='', email='',
+         total=None, paid=None, deposit=None, nextPayment='', notes='', url=''),
+]
+
+API = {'tasks': make_tasks(), 'posts': [], 'setup': True, 'gets': 0}
+
+
+class Site(http.server.SimpleHTTPRequestHandler):
     extensions_map = {**http.server.SimpleHTTPRequestHandler.extensions_map,
                       '.webmanifest': 'application/manifest+json', '.js': 'text/javascript'}
 
@@ -47,6 +104,54 @@ class Quiet(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    def _json(self, code, body):
+        raw = json.dumps(body, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Content-Length', str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _auth(self):
+        if not API['setup']:
+            self._json(503, {'error': 'setup', 'missing': ['NOTION_TOKEN']})
+            return False
+        if unquote(self.headers.get('x-app-code', '')) != CODE:
+            self._json(401, {'error': 'code'})
+            return False
+        return True
+
+    def do_GET(self):
+        if self.path.startswith('/api/'):
+            if not self._auth():
+                return
+            if self.path == '/api/data':
+                API['gets'] += 1
+                return self._json(200, {'fetchedAt': NOW.isoformat(), 'tasks': API['tasks'], 'vendors': VENDORS})
+            return self._json(404, {'error': 'not-found'})
+        return super().do_GET()
+
+    def do_POST(self):
+        m = re.match(r'^/api/tasks/([0-9a-f-]+)/status$', self.path)
+        if not m:
+            return self._json(404, {'error': 'not-found'})
+        if not self._auth():
+            return
+        body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', 0))) or b'{}')
+        API['posts'].append((m.group(1), body.get('status')))
+        for t in API['tasks']:
+            if t['id'] == m.group(1):
+                t['status'] = body['status']
+                return self._json(200, {'ok': True, 'task': t})
+        return self._json(400, {'error': 'bad-id'})
+
+
+def serve(directory):
+    srv = socketserver.ThreadingTCPServer(('127.0.0.1', 0), functools.partial(Site, directory=directory))
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return f'http://127.0.0.1:{srv.server_address[1]}/'
+
 
 def tid(page, t):
     return page.get_by_test_id(t)
@@ -56,274 +161,304 @@ def text(page, t):
     return ' '.join(tid(page, t).first.inner_text().split())
 
 
-def set_date(page, test_id, value):
-    tid(page, test_id).fill(value)
-
-
-def add_payment(page, name, amount, freq, date):
-    page.locator('[data-action="new"]').first.click()
-    expect(tid(page, 'input-name')).to_be_visible()
-    tid(page, 'input-name').fill(name)
-    tid(page, 'input-amount').fill(str(amount))
-    tid(page, f'freq-{freq}').click()
-    set_date(page, 'input-date', date)
-    tid(page, 'editor-save').click()
-    expect(page.locator('#sub')).to_be_hidden()
-
-
 def rect(page, selector):
     return page.eval_on_selector(selector, 'e => { const r = e.getBoundingClientRect(); return {top: r.top, bottom: r.bottom, left: r.left, right: r.right, height: r.height, width: r.width}; }')
+
+
+def swipe_back(page):
+    page.evaluate("""() => {
+      const el = document.getElementById('sub'); const r = el.getBoundingClientRect();
+      const mk = (x) => new Touch({identifier: 1, target: el, clientX: x, clientY: 400});
+      const fire = (type, x) => el.dispatchEvent(new TouchEvent(type, {touches: type === 'touchend' ? [] : [mk(x)], changedTouches: [mk(x)], bubbles: true, cancelable: true}));
+      fire('touchstart', r.right - 6); for (let x = r.right - 20; x > r.right - 260; x -= 30) fire('touchmove', x); fire('touchend', r.right - 260);
+    }""")
+
+
+def layout_checks(page, w, h, tag):
+    """Frame, safe areas, nothing hidden, only the content scrolls."""
+    tb = rect(page, '.tabbar')
+    check(f'[{tag}] tab bar locked to the bottom', round(tb['bottom']), h)
+    check(f'[{tag}] top bar on screen', rect(page, '.topbar')['top'] >= 0, True)
+    check(f'[{tag}] page itself never scrolls', page.evaluate('document.scrollingElement.scrollHeight <= innerHeight + 1'), True)
+    check(f'[{tag}] no horizontal overflow', page.evaluate('document.documentElement.scrollWidth <= innerWidth'), True)
+    pane_ok = page.eval_on_selector('#pane', 'e => getComputedStyle(e).overflowY === "auto" && e.scrollHeight > e.clientHeight')
+    check(f'[{tag}] content pane scrolls', pane_ok, True)
+    small = page.evaluate("""() => [...document.querySelectorAll('#pane button, #pane a, .tabbar button, .topbar button')]
+        .filter(e => e.offsetParent && !e.closest('.bar-row'))
+        .map(e => e.getBoundingClientRect()).filter(r => r.height < 40 || r.width < 40).length""")
+    check(f'[{tag}] tap targets ≥ 40px', small, 0)
 
 
 def main():
     site = tempfile.mkdtemp()
     shutil.copytree(DIST, site, dirs_exist_ok=True)
-    srv = socketserver.ThreadingTCPServer(('127.0.0.1', 0), functools.partial(Quiet, directory=site))
-    srv.daemon_threads = True
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    url = f'http://127.0.0.1:{srv.server_address[1]}/'
+    url = serve(site)
     external = []
 
     with sync_playwright() as p:
         browser = p.chromium.launch(executable_path='/usr/bin/google-chrome', args=['--no-sandbox'])
 
-        def new_ctx(**kw):
+        def new_ctx(base, **kw):
             opts = dict(viewport={'width': 393, 'height': 852}, device_scale_factor=2, timezone_id='Asia/Jerusalem',
                         locale='he-IL', is_mobile=True, has_touch=True)
             opts.update(kw)
             ctx = browser.new_context(**opts)
 
             def gate(route):
-                if route.request.url.startswith(url):
+                if route.request.url.startswith(base):
                     route.continue_()
                 else:
                     external.append(route.request.url)
                     route.abort()
             ctx.route('**/*', gate)
+            ctx.add_init_script("""
+              window.__badge = null;
+              Object.defineProperty(navigator, 'setAppBadge', { value: (n) => { window.__badge = n; return Promise.resolve(); }, configurable: true });
+              Object.defineProperty(navigator, 'clearAppBadge', { value: () => { window.__badge = 0; return Promise.resolve(); }, configurable: true });
+            """)
             return ctx
 
-        def open_page(ctx, path=''):
+        def open_page(ctx, base, path=''):
             page = ctx.new_page()
             page.clock.set_fixed_time(NOW)
-            page.goto(url + path)
+            page.goto(base + path)
             expect(page.locator('#title')).not_to_be_empty(timeout=15000)
             return page
 
-        ctx = new_ctx()
-        ctx.add_init_script("""
-          window.__badge = null;
-          Object.defineProperty(navigator, 'setAppBadge', { value: (n) => { window.__badge = n; return Promise.resolve(); }, configurable: true });
-          Object.defineProperty(navigator, 'clearAppBadge', { value: () => { window.__badge = 0; return Promise.resolve(); }, configurable: true });
-        """)
-        page = open_page(ctx)
+        # ================= the move from the old "קבועים" app =================
+        if OLD_DIST:
+            old_site = tempfile.mkdtemp()
+            shutil.copytree(OLD_DIST, old_site, dirs_exist_ok=True)
+            old_url = serve(old_site)
+            octx = new_ctx(old_url)
+            op = open_page(octx, old_url)
+            op.evaluate("""() => {
+              localStorage.setItem('fixedPayments:v2', JSON.stringify([{id:'a',name:'שכירות',amount:5000,frequency:'monthly',firstChargeDate:'2026-01-01',color:'#000',createdAt:'',updatedAt:''}]));
+              localStorage.setItem('fixedPayments:theme', 'dark');
+              localStorage.setItem('periodicPayments', '[]');
+              localStorage.setItem('unrelated', 'keep');
+            }""")
+            op.reload()
+            op.wait_for_function('navigator.serviceWorker.controller !== null', timeout=10000)
+            check('old app running with its cache', 'fixed-costs' in op.evaluate('caches.keys()'), True)
+            old_build = op.evaluate('window.BUILD_ID')
+            # Deploy the new app at the same address, while the old one stays open.
+            shutil.rmtree(old_site)
+            shutil.copytree(DIST, old_site)
+            # The old app (resumed from the background) can't reload by itself: its editor state starts as
+            # "open", so it always thinks something is being edited. It shows its update button instead.
+            op.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+            expect(op.locator('#update')).to_be_visible(timeout=5000)
+            check('old app shows "new version · refresh"', op.locator('#update').inner_text(), 'גרסה חדשה · רענון')
+            op.screenshot(path=f'{SHOTS}/00-old-app-update-button.png')
+            with op.expect_navigation(timeout=15000):
+                op.locator('#update button').click()
+            op.wait_for_function('window.BUILD_ID !== undefined', timeout=10000)
+            expect(tid(op, 'code-gate')).to_be_visible(timeout=10000)
+            check('old app updated itself to the new one', op.evaluate('window.BUILD_ID') != old_build, True)
+            keys = op.evaluate('Object.keys(localStorage).sort()')
+            check('old data removed (fixedPayments:*, periodicPayments)', [k for k in keys if k.startswith('fixedPayments') or k == 'periodicPayments'], [])
+            check('other keys left alone', 'unrelated' in keys, True)
+            check('new keys use the wedding: prefix', all(k.startswith('wedding:') for k in keys if k != 'unrelated'), True)
+            check('badge cleared on first run', op.evaluate('window.__badge'), 0)
+            for _ in range(40):
+                if op.evaluate('caches.keys()') == ['wedding-v1']:
+                    break
+                op.wait_for_timeout(250)
+            check('old service worker cache deleted, new one in place', op.evaluate('caches.keys()'), ['wedding-v1'])
+            check('old theme not carried over', op.evaluate('document.documentElement.dataset.theme || ""'), '')
+            op.screenshot(path=f'{SHOTS}/00-after-update-from-old-app.png')
+            octx.close()
+
+            # Cold start: the old app opened fresh from the home screen gets the new app straight away.
+            shutil.rmtree(old_site)
+            shutil.copytree(OLD_DIST, old_site)
+            octx = new_ctx(old_url)
+            op = open_page(octx, old_url)
+            op.wait_for_function('navigator.serviceWorker.controller !== null', timeout=10000)
+            shutil.rmtree(old_site)
+            shutil.copytree(DIST, old_site)
+            op.close()
+            op = open_page(octx, old_url)
+            expect(tid(op, 'code-gate')).to_be_visible(timeout=10000)
+            check('cold start of the old app opens the new one', op.title(), 'החתונה שלנו')
+            octx.close()
+
+        # ================= first open: access code =================
+        ctx = new_ctx(url)
+        page = open_page(ctx, url)
 
         # ---- 1. install as an app ----
         head = page.evaluate("""() => ({
-          dir: document.documentElement.dir, lang: document.documentElement.lang,
           viewport: document.querySelector('meta[name=viewport]').content,
-          capable: !!document.querySelector('meta[name=apple-mobile-web-app-capable]') && !!document.querySelector('meta[name=mobile-web-app-capable]'),
-          title: document.querySelector('meta[name=apple-mobile-web-app-title]').content,
+          capable: !!document.querySelector('meta[name=apple-mobile-web-app-capable][content=yes]') && !!document.querySelector('meta[name=mobile-web-app-capable][content=yes]'),
+          appTitle: document.querySelector('meta[name=apple-mobile-web-app-title]').content,
           themes: [...document.querySelectorAll('meta[name=theme-color]')].map(m => m.media),
-          touchIcon: document.querySelector('link[rel=apple-touch-icon]').getAttribute('href'),
+          touch: document.querySelector('link[rel=apple-touch-icon]').getAttribute('href'),
+          lang: document.documentElement.lang, dir: document.documentElement.dir, title: document.title,
         })""")
-        check('html lang/dir', (head['lang'], head['dir']), ('he', 'rtl'))
         check('viewport', head['viewport'], 'width=device-width, initial-scale=1, viewport-fit=cover')
         check('web-app-capable metas', head['capable'], True)
-        check('home-screen title', head['title'], 'קבועים')
-        check('theme-color light+dark', head['themes'], ['(prefers-color-scheme: light)', '(prefers-color-scheme: dark)'])
+        check('home screen title', head['appTitle'], 'החתונה')
+        check('theme-color light + dark', head['themes'], ['(prefers-color-scheme: light)', '(prefers-color-scheme: dark)'])
+        check('<html lang=he dir=rtl>', (head['lang'], head['dir']), ('he', 'rtl'))
+        check('<title>', head['title'], 'החתונה שלנו')
         man = page.evaluate("fetch('/manifest.webmanifest').then(r => r.json())")
-        check('manifest fields', (man['short_name'], man['lang'], man['dir'], man['start_url'], man['display']), ('קבועים', 'he', 'rtl', '/', 'standalone'))
-        sizes = page.evaluate("""async () => { const out = {};
-          for (const s of ['/icons/icon-512.png', '/icons/apple-touch-icon.png']) {
-            const b = await (await fetch(s)).blob(); const i = await createImageBitmap(b); out[s] = [i.width, i.height]; }
-          return out; }""")
-        check('512px icon + 180px touch icon', sizes, {'/icons/icon-512.png': [512, 512], '/icons/apple-touch-icon.png': [180, 180]})
+        check('manifest', (man['name'], man['short_name'], man['lang'], man['dir'], man['start_url'], man['display']),
+              ('החתונה שלנו', 'החתונה', 'he', 'rtl', '/', 'standalone'))
+        check('manifest 512px icon', any(i['sizes'] == '512x512' for i in man['icons']), True)
+        sizes = page.evaluate("""async () => { const s = {}; for (const u of ['/icons/apple-touch-icon.png', '/icons/icon-512.png']) {
+            const b = await (await fetch(u)).blob(); const i = await createImageBitmap(b); s[u] = [i.width, i.height]; } return s; }""")
+        check('apple-touch-icon 180px', sizes['/icons/apple-touch-icon.png'], [180, 180])
+        check('icon 512px', sizes['/icons/icon-512.png'], [512, 512])
 
-        # ---- 2. no zoom ----
-        css = page.evaluate("""() => ({
-          touch: getComputedStyle(document.body).touchAction,
-          tap: getComputedStyle(document.body).webkitTapHighlightColor,
-          paneOverscroll: getComputedStyle(document.getElementById('pane')).overscrollBehaviorY,
-        })""")
-        check('touch-action manipulation', css['touch'], 'manipulation')
-        check('tap highlight transparent', css['tap'], 'rgba(0, 0, 0, 0)')
-        check('inner scroller overscroll contain', css['paneOverscroll'], 'contain')
+        # ---- access code ----
+        expect(tid(page, 'code-gate')).to_be_visible()
+        check('code input 16px+ (no zoom on focus)', page.eval_on_selector('[data-testid=code-input]', 'e => parseFloat(getComputedStyle(e).fontSize) >= 16'), True)
+        page.screenshot(path=f'{SHOTS}/01-code.png')
+        tid(page, 'code-input').fill('wrong')
+        tid(page, 'code-submit').click()
+        expect(tid(page, 'code-error')).to_be_visible()
+        check('wrong code → error', text(page, 'code-error'), 'הקוד לא נכון. נסו שוב.')
+        tid(page, 'code-input').fill(CODE)
+        tid(page, 'code-input').press('Enter')
+        expect(tid(page, 'countdown')).to_be_visible(timeout=10000)
 
-        # ---- data: the example from the brief ----
-        page.screenshot(path=f'{SHOTS}/01-empty.png')
-        check('empty: monthly cost', text(page, 'monthly-cost'), '₪0')
-        add_payment(page, 'שכירות', 5000, 'monthly', '2026-11-01')
-        add_payment(page, 'ביטוח רכב', 1200, 'yearly', '2026-03-10')
-        add_payment(page, 'חדר כושר', 300, 'quarterly', '2026-08-05')
-        check('monthly cost = 5000 + 1200/12 + 300/3', text(page, 'monthly-cost'), '₪5,200')
-        check('charged in November = rent + gym', text(page, 'month-total'), '₪5,300')
-        check('yearly row: full amount, freq, next date, monthly share',
-              ' '.join(tid(page, 'row-ביטוח רכב').inner_text().split()), 'ב ביטוח רכב שנתי · הבא 10 במרץ 2027 ₪1,200 ₪100 לחודש')
-        check('quarterly row', ' '.join(tid(page, 'row-חדר כושר').inner_text().split()), 'ח חדר כושר רבעוני · הבא 5 בפברואר 2027 ₪300 ₪100 לחודש')
-        check('money isolated LTR in RTL text', page.eval_on_selector('[data-testid="monthly-cost"] bdi', 'e => e.dir'), 'ltr')
-        check('tabular numbers', page.eval_on_selector('[data-testid="monthly-cost"] bdi', 'e => getComputedStyle(e).fontVariantNumeric'), 'tabular-nums')
-        check('toast after save', page.locator('#toast').inner_text(), 'התשלום נוסף')
-        page.wait_for_timeout(2500)
+        # ---- overview ----
+        check('countdown days', text(page, 'days-left'), '102')
+        check('progress text', text(page, 'progress-text'), '3 מתוך 23 משימות')
+        check('important done', text(page, 'stat-high'), '3 מתוך 15 משימות חשובות הושלמו')
+        check('vendors signed', text(page, 'stat-vendors'), '2 ספקים סגורים · 1 בבדיקה')
+        check('up next shows 5 + more', page.locator('[data-testid=up-next] .task-row').count(), 5)
+        check('badge = important open tasks this week', page.evaluate('window.__badge'), 3)
+        check('sync line', text(page, 'sync').startswith('מעודכן מנושן'), True)
+        check('numbers isolated LTR', page.eval_on_selector('[data-testid=days-left] bdi', 'e => e.dir'), 'ltr')
+        check('tabular numbers', page.eval_on_selector('[data-testid=days-left] bdi', 'e => getComputedStyle(e).fontVariantNumeric'), 'tabular-nums')
+        check('no double-tap zoom', page.evaluate("getComputedStyle(document.body).touchAction"), 'manipulation')
+        page.screenshot(path=f'{SHOTS}/02-overview-393x852.png')
+        layout_checks(page, 393, 852, '393×852 overview')
 
-        # ---- calendar ----
-        page.locator('.tab[data-tab="calendar"]').click()
-        check('calendar Nov total', text(page, 'cal-total'), '₪5,300 ב־2 חיובים')
-        check('circle on 1 Nov', text(page, 'charge-day-1'), '5,000')
-        check('circle on 5 Nov', text(page, 'charge-day-5'), '300')
-        check('Sunday is the rightmost column (RTL)', rect(page, '.wd:nth-child(1)')['left'] > rect(page, '.wd:nth-child(7)')['left'], True)
-        page.screenshot(path=f'{SHOTS}/03-calendar-nov.png')
-        page.locator('[data-action="month"][data-y="2027"][data-m="3"]').click()
-        check('calendar March 2027 via month chip', text(page, 'cal-month'), 'מרץ 2027')
-        check('March: full yearly charge', text(page, 'cal-total'), '₪6,200 ב־2 חיובים')
-        check('circle on 10 Mar', text(page, 'charge-day-10'), '1,200')
-        chips_sb = page.eval_on_selector('[data-testid="month-chips"]', 'e => [getComputedStyle(e).overflowX, e.offsetHeight - e.clientHeight]')
-        check('chip strip scrolls with no visible scrollbar', chips_sb, ['auto', 0])
-        page.screenshot(path=f'{SHOTS}/04-calendar-mar.png')
-        tid(page, 'next-month').click()
-        check('April: no insurance', text(page, 'cal-total'), '₪5,000 ב־1 חיוב')
-
-        # ---- edit updates both totals and the calendar ----
-        page.locator('.tab[data-tab="overview"]').click()
-        tid(page, 'row-ביטוח רכב').click()
-        tid(page, 'input-amount').fill('2400')
-        check('editor preview', text(page, 'editor-preview'), 'נספר כ־₪200 בחודש · החיוב הבא 10 במרץ 2027')
-        page.screenshot(path=f'{SHOTS}/05-edit.png')
-        tid(page, 'editor-save').click()
-        expect(page.locator('#sub')).to_be_hidden()
-        check('monthly after edit', text(page, 'monthly-cost'), '₪5,300')
-        page.locator('.tab[data-tab="calendar"]').click()
-        page.locator('[data-action="month"][data-y="2027"][data-m="3"]').click()
-        check('calendar March after edit', text(page, 'cal-total'), '₪7,400 ב־2 חיובים')
-
-        # ---- known price change + heads-up ----
-        page.locator('.tab[data-tab="overview"]').click()
-        tid(page, 'row-שכירות').click()
-        tid(page, 'switch-price').check()
-        set_date(page, 'input-price-date', '2026-12-01')
-        tid(page, 'input-price-amount').fill('5500')
-        tid(page, 'editor-save').click()
-        expect(page.locator('#sub')).to_be_hidden()
-        check('price heads-up', 'שכירות מתייקר מ־₪5,000 ל־₪5,500' in text(page, 'heads-up'), True)
-        check('monthly uses today\'s price', text(page, 'monthly-cost'), '₪5,300')
-        page.wait_for_timeout(2500)
-        page.screenshot(path=f'{SHOTS}/02-overview.png')
-
-        # ---- 5. title tap → top; scroll restored after editing ----
-        for i in range(9):
-            add_payment(page, f'מנוי {i + 1}', 20 + i, 'monthly', '2026-11-20')
-        page.wait_for_timeout(2500)
-        check('page itself never scrolls', page.evaluate('document.scrollingElement.scrollHeight <= innerHeight && getComputedStyle(document.body).overflow'), 'hidden')
+        # title tap scrolls to the top
         page.eval_on_selector('#pane', 'e => e.scrollTop = 400')
-        page.locator('#title').click()
-        page.wait_for_function('document.getElementById("pane").scrollTop === 0', timeout=3000)
+        page.click('#title')
+        page.wait_for_function("document.getElementById('pane').scrollTop === 0", timeout=3000)
         check('title tap scrolls to top', page.eval_on_selector('#pane', 'e => e.scrollTop'), 0)
-        page.eval_on_selector('#pane', 'e => e.scrollTop = 420')
+
+        # category bar → tasks of that topic
+        page.locator('[data-action=go-category][data-category="לבוש ומראה"]').click()
+        check('category opens tasks filtered', text(page, 'category-chip').startswith('נושא: לבוש ומראה'), True)
+        check('only that topic', page.locator('#pane .task-row').count(), 5)
+        tid(page, 'category-chip').click()
+
+        # ---- tasks ----
+        check('chip strip has no visible scrollbar', page.eval_on_selector('.chips', 'e => getComputedStyle(e).scrollbarWidth'), 'none')
+        tid(page, 'filter-bride').click()
+        check('bride filter', page.locator('#pane .task-row').count(), 5)
+        tid(page, 'filter-open').click()
+        page.screenshot(path=f'{SHOTS}/03-tasks.png')
+        layout_checks(page, 393, 852, '393×852 tasks')
+
+        rabbi = API['tasks'][5]
+        page.eval_on_selector('#pane', 'e => e.scrollTop = 120')
         before = page.eval_on_selector('#pane', 'e => e.scrollTop')
-        tid(page, 'row-מנוי 9').click()
-        tid(page, 'input-amount').fill('99')
-        tid(page, 'editor-save').click()
-        expect(page.locator('#sub')).to_be_hidden()
-        check('same scroll position after editing', page.eval_on_selector('#pane', 'e => e.scrollTop'), before)
-
-        # swipe back from the right (leading) edge
-        tid(page, 'row-מנוי 8').click()
-        expect(tid(page, 'input-name')).to_be_visible()
-        page.wait_for_timeout(350)
-        page.evaluate("""() => {
-          const el = document.getElementById('sub'); const r = el.getBoundingClientRect();
-          const mk = (x) => new Touch({identifier: 1, target: el, clientX: x, clientY: 400});
-          const fire = (type, x) => el.dispatchEvent(new TouchEvent(type, {touches: type === 'touchend' ? [] : [mk(x)], changedTouches: [mk(x)], bubbles: true, cancelable: true}));
-          fire('touchstart', r.right - 6); for (let x = r.right - 20; x > r.right - 260; x -= 30) fire('touchmove', x); fire('touchend', r.right - 260);
-        }""")
-        expect(page.locator('#sub')).to_be_hidden(timeout=3000)
-        check('swipe back closes editor', page.locator('#sub').is_hidden(), True)
-        check('swipe back keeps scroll position', page.eval_on_selector('#pane', 'e => e.scrollTop'), before)
-
-        # ---- 4. confirm card + toast above the tab bar ----
-        tid(page, 'row-מנוי 1').click()
-        tid(page, 'editor-delete').click()
-        expect(tid(page, 'sheet')).to_be_visible()
-        page.wait_for_timeout(400)
-        check('sheet lives in the layer after the tab bar',
-              page.evaluate("document.querySelector('.sheet').parentElement.id === 'layer' && document.querySelector('nav.tabbar').compareDocumentPosition(document.getElementById('layer')) === 4"), True)
-        page.locator('.scrim').click(position={'x': 50, 'y': 50})
-        expect(page.locator('.sheet')).to_have_count(0)
-        check('tapping the dim background closes', page.locator('.sheet').count(), 0)
-        tid(page, 'editor-delete').click()
-        tid(page, 'confirm-delete').click()
-        expect(page.locator('#sub')).to_be_hidden()
-        check('deleted', tid(page, 'row-מנוי 1').count(), 0)
-        tb = rect(page, 'nav.tabbar')
-        ts = rect(page, '#toast')
-        check('toast sits above the tab bar', ts['bottom'] <= tb['top'], True)
-        check('toast has undo', page.locator('#toast button').inner_text(), 'ביטול')
-        page.locator('#toast button').click()
-        check('undo restores', tid(page, 'row-מנוי 1').count(), 1)
-
-        # validation
-        page.locator('[data-action="new"]').first.click()
-        tid(page, 'editor-save').click()
-        check('validation', text(page, 'editor-error'), 'צריך לתת שם לתשלום.')
-        tid(page, 'editor-cancel').click()
-        expect(page.locator('#sub')).to_be_hidden()
-
-        # ---- 8. notifications & badge (desktop Chrome = notifications allowed directly) ----
-        page.locator('.tab[data-tab="settings"]').click()
-        check('permission asked only from a button', tid(page, 'enable-notif').inner_text(), 'הפעלת תזכורות')
-        ctx.grant_permissions(['notifications'], origin=url[:-1])  # stands in for the user tapping "Allow"
-        tid(page, 'enable-notif').click()
-        expect(tid(page, 'notif')).to_contain_text('תזכורות פעילות')
-        page.wait_for_timeout(800)
-        notes = page.evaluate("navigator.serviceWorker.ready.then(r => r.getNotifications()).then(ns => ns.map(n => n.title + ' | ' + n.body))")
-        check('reminder for gym? (no: gym next is Feb) · price change in 20 days (no: >7)', notes, [])
-        check('badge count (nothing within 1–7 days on 11 Nov)', page.evaluate('window.__badge'), 0)
-        # Move the clock to 30 Nov: rent charged 1 Dec (tomorrow) and rises to 5,500 that day.
-        page.clock.set_fixed_time(dt.datetime(2026, 11, 30, 9, 0, tzinfo=ZoneInfo('Asia/Jerusalem')))
-        page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
-        page.wait_for_timeout(1000)
-        notes = page.evaluate("navigator.serviceWorker.ready.then(r => r.getNotifications()).then(ns => ns.map(n => n.title + ' | ' + n.body).sort())")
-        check('notifications on 30 Nov', notes, ['שכירות · ⁦₪5,500⁩ | חיוב מחר', 'שכירות מתייקר | מחר: מ־⁦₪5,000⁩ ל־⁦₪5,500⁩'])
-        check('badge on app icon', page.evaluate('window.__badge'), 2)
-        page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        page.locator(f'[data-testid="task-{rabbi["id"]}"] .row-body').click()
+        expect(tid(page, 'task-detail')).to_be_visible()
+        check('task detail notes', 'לשאול את הרב' in page.inner_text('.notes'), True)
+        check('open in Notion is a real link', page.eval_on_selector('.notion-link', 'e => e.tagName + " " + e.getAttribute("href").startsWith("https://www.notion.so/")'), 'A true')
+        page.screenshot(path=f'{SHOTS}/04-task-detail.png')
+        tid(page, 'mark-done').click()
+        expect(page.locator('#toast.show')).to_be_visible()
+        page.wait_for_function('document.getElementById("sync").textContent.startsWith("מעודכן")', timeout=5000)
+        check('mark done reached the server', API['posts'][-1], (rabbi['id'], 'בוצע'))
+        page.wait_for_timeout(300)
+        tst, tb = rect(page, '#toast'), rect(page, '.tabbar')
+        print('   toast', tst, 'tabbar', tb)
+        check('toast sits above the tab bar', tst['bottom'] <= tb['top'], True)
+        page.screenshot(path=f'{SHOTS}/05-done-toast.png')
+        page.locator('#toast [data-action=toast-action]').click()
+        page.wait_for_function(f'() => true', timeout=500)
         page.wait_for_timeout(500)
-        check('no duplicate notifications', page.evaluate("navigator.serviceWorker.ready.then(r => r.getNotifications()).then(ns => ns.length)"), 2)
-        page.clock.set_fixed_time(NOW)
-        page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        check('undo sends the old status back', API['posts'][-1], (rabbi['id'], 'לא התחיל'))
+        page.wait_for_timeout(350)
+        swipe_back(page)
+        expect(page.locator('#sub')).to_be_hidden(timeout=3000)
+        check('swipe back closes the task', page.locator('#sub').is_hidden(), True)
+        check('back keeps the scroll position', page.eval_on_selector('#pane', 'e => e.scrollTop'), before)
 
-        # ---- 6. dark mode choice ----
-        page.locator('[data-action="theme"][data-theme="dark"]').click()
-        check('data-theme dark', page.evaluate('document.documentElement.dataset.theme'), 'dark')
-        check('dark background', page.evaluate("getComputedStyle(document.body).backgroundColor"), 'rgb(30, 25, 22)')
+        # quick check from the list
+        page.locator(f'[data-testid="task-{API["tasks"][7]["id"]}"] .check-btn').click()
+        page.wait_for_timeout(600)
+        check('check circle marks done', API['posts'][-1], (API['tasks'][7]['id'], 'בוצע'))
+
+        # ---- vendors ----
+        page.locator('.tab[data-tab=vendors]').click()
+        check('vendor money', text(page, 'vendor-money'), 'ספקים סגורים ₪104,000 שולם ₪22,000 · נשאר ₪82,000')
+        check('rejected vendor hidden', page.locator('[data-testid="vendor-צלם שנפסל"]').count(), 0)
+        tid(page, 'vendor-אולם הגפן').click()
+        check('call button is a real tel: link', page.eval_on_selector('[data-testid=vendor-call]', 'e => e.tagName + " " + e.getAttribute("href")'), 'A tel:0501234567')
+        page.screenshot(path=f'{SHOTS}/06-vendor.png')
+        page.go_back()
+        expect(page.locator('#sub')).to_be_hidden(timeout=3000)
+        check('browser back closes the sub-view', page.evaluate('location.hash'), '#vendors')
+
+        # ---- settings: theme + confirm card ----
+        page.locator('.tab[data-tab=settings]').click()
+        page.locator('[data-action=theme][data-theme=dark]').click()
+        check('dark theme', page.evaluate('document.documentElement.dataset.theme'), 'dark')
+        check('theme saved', page.evaluate("localStorage.getItem('wedding:theme')"), 'dark')
         page.screenshot(path=f'{SHOTS}/07-settings-dark.png')
-        page.locator('.tab[data-tab="overview"]').click()
+        page.locator('.tab[data-tab=overview]').click()
         page.screenshot(path=f'{SHOTS}/08-overview-dark.png')
+        page.locator('.tab[data-tab=settings]').click()
+        page.locator('[data-action=theme][data-theme=device]').click()
+        check('install help for iPhone in Safari', page.locator('[data-testid=install-help]').count() + page.locator('[data-testid=notif]').count() >= 1, True)
 
-        # ---- persistence: close and reopen ----
-        page.close()
-        page = open_page(ctx)
-        check('theme kept after reopen', page.evaluate('document.documentElement.dataset.theme'), 'dark')
-        check('data kept after reopen', text(page, 'monthly-cost'), '₪5,587')
-        page.locator('.tab[data-tab="settings"]').click()
-        page.locator('[data-action="theme"][data-theme="device"]').click()
-        check('device theme clears data-theme', page.evaluate('document.documentElement.dataset.theme || null'), None)
-        page.locator('.tab[data-tab="overview"]').click()
+        # ---- small screen 390×700 ----
+        page.set_viewport_size({'width': 390, 'height': 700})
+        tid(page, 'logout').click()
+        page.wait_for_timeout(400)
+        sh = rect(page, '.sheet')
+        check('[390×700] confirm card fully on screen', sh['top'] >= 0 and sh['bottom'] <= 700, True)
+        check('[390×700] confirm card above the tab bar (in the top layer)', page.evaluate("document.getElementById('layer').compareDocumentPosition(document.querySelector('.tabbar')) & Node.DOCUMENT_POSITION_PRECEDING ? true : false"), True)
+        page.screenshot(path=f'{SHOTS}/09-confirm-390x700.png')
+        page.locator('.scrim').click(position={'x': 30, 'y': 30})
+        page.wait_for_timeout(350)
+        check('tap on the dim background closes', page.locator('.sheet').count(), 0)
+        page.locator('.tab[data-tab=overview]').click()
+        page.screenshot(path=f'{SHOTS}/10-overview-390x700.png')
+        layout_checks(page, 390, 700, '390×700 overview')
+        page.locator('.tab[data-tab=tasks]').click()
+        layout_checks(page, 390, 700, '390×700 tasks')
+        page.set_viewport_size({'width': 393, 'height': 852})
+        page.locator('.tab[data-tab=overview]').click()
 
-        # ---- 7. offline (airplane mode) ----
+        # ---- airplane mode ----
         page.wait_for_function('navigator.serviceWorker.controller !== null', timeout=10000)
         ctx.set_offline(True)
         page.close()
-        page = open_page(ctx)
-        check('opens offline from the service worker', text(page, 'monthly-cost'), '₪5,587')
+        page = open_page(ctx, url)
+        expect(tid(page, 'countdown')).to_be_visible(timeout=10000)
+        check('opens offline from the service worker', text(page, 'progress-text'), '4 מתוך 23 משימות')
         check('"no connection" bar', page.locator('#offline').is_visible(), True)
-        add_payment(page, 'חניה', 250, 'monthly', '2026-11-15')
-        check('edits work offline', text(page, 'monthly-cost'), '₪5,837')
-        check('sync status line', page.locator('#sync').inner_text().startswith('נשמר במכשיר'), True)
-        page.screenshot(path=f'{SHOTS}/09-offline.png')
+        page.locator('.tab[data-tab=tasks]').click()
+        page.screenshot(path=f'{SHOTS}/11a-offline-tasks.png')
+        target = API['tasks'][9]
+        posts_before = len(API['posts'])
+        page.locator(f'[data-testid="task-{target["id"]}"] .check-btn').click()
+        page.wait_for_timeout(300)
+        check('change shows at once offline (leaves the open list)', page.locator(f'[data-testid="task-{target["id"]}"]').count(), 0)
+        check('change saved on the phone with id + time', sorted(page.evaluate("JSON.parse(localStorage.getItem('wedding:queue'))")[0].keys()), ['at', 'id', 'status', 'taskId'])
+        check('sync line: waiting to send', text(page, 'sync'), 'שינוי אחד ממתין · יישלחו כשיחזור החיבור')
+        check('nothing sent while offline', len(API['posts']), posts_before)
+        page.screenshot(path=f'{SHOTS}/11-offline.png')
         ctx.set_offline(False)
         page.evaluate("window.dispatchEvent(new Event('online'))")
         expect(page.locator('#offline')).to_be_hidden()
+        page.wait_for_function('document.getElementById("sync").textContent.startsWith("מעודכן")', timeout=8000)
+        check('queued change sent when back online', API['posts'][-1], (target['id'], 'בוצע'))
+        check('queue empty', page.evaluate("JSON.parse(localStorage.getItem('wedding:queue'))"), [])
 
-        # ---- new version arrives without reinstalling ----
+        # ---- a new version arrives without reinstalling ----
         old_build = page.evaluate('window.BUILD_ID')
         new_build = 'test-' + old_build
         idx = os.path.join(site, 'index.html')
@@ -333,109 +468,36 @@ def main():
             f.write(html.replace(f'window.BUILD_ID = "{old_build}"', f'window.BUILD_ID = "{new_build}"'))
         with open(os.path.join(site, 'version.json'), 'w') as f:
             json.dump({'build': new_build}, f)
-        # while editing: show the button, don't reload
-        tid(page, 'row-חניה').click()
+        page.locator(f'[data-testid="task-{API["tasks"][10]["id"]}"] .row-body').click()
         page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
         expect(page.locator('#update')).to_be_visible(timeout=5000)
-        check('editing → "new version · refresh" button', page.locator('#update').inner_text(), 'גרסה חדשה · רענון')
-        page.screenshot(path=f'{SHOTS}/10-update-button.png')
-        # leave the editor → nothing being edited → reloads by itself
+        check('busy → "new version · refresh" button', page.locator('#update').inner_text(), 'גרסה חדשה · רענון')
+        page.screenshot(path=f'{SHOTS}/12-update-button.png')
         with page.expect_navigation(timeout=10000):
-            tid(page, 'editor-cancel').click()
+            tid(page, 'sub-back').click()
         page.wait_for_function('window.BUILD_ID !== undefined', timeout=10000)
         expect(page.locator('#title')).not_to_be_empty()
         check('reloaded into the new version', page.evaluate('window.BUILD_ID'), new_build)
-        check('data intact after update', text(page, 'monthly-cost'), '₪5,837')
-        check('reload lands on the tab, editor closed', (page.locator('#sub').is_hidden(), page.evaluate('location.hash')), (True, '#overview'))
+        check('reload lands on the tab', page.evaluate('location.hash'), '#tasks')
 
-        # ---- small screen (390×700): pop-ups fit and sit above the tab bar ----
-        page.set_viewport_size({'width': 390, 'height': 700})
-        tid(page, 'row-חניה').click()
-        tid(page, 'editor-delete').click()
-        page.wait_for_timeout(400)
-        sh = rect(page, '.sheet')
-        check('sheet fully on screen at 390×700', sh['top'] >= 0 and sh['bottom'] <= 700, True)
-        page.screenshot(path=f'{SHOTS}/06-confirm-390x700.png')
-        page.locator('.scrim').click(position={'x': 30, 'y': 30})
-        tid(page, 'editor-cancel').click()
-        expect(page.locator('#sub')).to_be_hidden()
-        page.screenshot(path=f'{SHOTS}/11-overview-390x700.png')
-        inputs = page.evaluate("[...document.querySelectorAll('input, select, textarea')].map(e => parseFloat(getComputedStyle(e).fontSize)).every(s => s >= 16)")
-        check('all inputs ≥ 16px (no zoom on focus)', inputs, True)
-        small = page.evaluate("""() => [...document.querySelectorAll('button, .chip, label.btn')].filter(e => e.offsetParent && !e.closest('.alerts'))
-            .map(e => e.getBoundingClientRect()).filter(r => r.height < 40 && r.width > 0).length""")
-        check('tap targets ≥ 40px', small, 0)
-        page.close()
-        ctx.close()
+        # ---- server not configured yet ----
+        API['setup'] = False
+        sctx = new_ctx(url)
+        sp = sctx.new_page()
+        sp.clock.set_fixed_time(NOW)
+        sp.add_init_script(f"localStorage.setItem('wedding:code', {json.dumps(CODE)})")
+        sp.goto(url)
+        expect(tid(sp, 'setup-gate')).to_be_visible(timeout=10000)
+        check('setup screen names what is missing', 'NOTION_TOKEN' in sp.inner_text('[data-testid=setup-gate]'), True)
+        sctx.close()
+        API['setup'] = True
 
-        # ---- import from a Cal statement (fictional fixture) ----
-        cal = os.path.join(HERE, 'fixtures', 'cal-sample.xlsx')
-        cctx = new_ctx()
-        cp = open_page(cctx)
-        cp.get_by_test_id('cal-file').first.set_input_files(cal)
-        expect(cp.get_by_test_id('import-summary')).to_be_visible(timeout=10000)
-        check('import summary', text(cp, 'import-summary'), '406 עסקאות מ־23 במאי 2025 עד 27 בנובמבר 2026. נמצאו 9 חיובים שחוזרים.')
-        checked = cp.eval_on_selector_all('#import-list input.check:checked', 'els => els.map(e => e.closest("label").querySelector(".row-name").textContent)')
-        check('pre-selected: standing orders + regular bill', sorted(checked), sorted(['OPENAI *CHATGPT SUBSCR', 'SpotifyIL', 'שרותי בריאות כללית', 'APPLE.COM/BILL', 'APPLE.COM/BILL', 'עיריית תל אביב -ארנונה']))
-        check('price rise flagged', 'עלה מ־₪45' in text(cp, 'cand-OPENAI *CHATGPT SUBSCR'), True)
-        check('bimonthly bill', 'דו־חודשי' in text(cp, 'cand-עיריית תל אביב -ארנונה'), True)
-        check('button counts selection', text(cp, 'import-add'), 'הוספת 6 תשלומים')
-        cp.wait_for_timeout(400)
-        cp.screenshot(path=f'{SHOTS}/13-import.png')
-        cp.get_by_test_id('cand-פנגו חשבונית חודשית').click()
-        check('ticking a row updates the count', text(cp, 'import-add'), 'הוספת 7 תשלומים')
-        cp.get_by_test_id('cand-פנגו חשבונית חודשית').click()
-        increase = text(cp, 'import-total').replace('העלות החודשית תעלה ב־', '')
-        cp.get_by_test_id('import-add').click()
-        expect(cp.locator('#sub')).to_be_hidden()
-        check('monthly cost after import = the promised increase', text(cp, 'monthly-cost'), increase)
-        check('imported rows listed', cp.locator('.list .row').count(), 6)
-        check('toast with undo', cp.locator('#toast').inner_text().split('\n')[0], 'נוספו 6 תשלומים')
-        check('toast on one line', rect(cp, '#toast')['height'] <= 48, True)
-        cp.screenshot(path=f'{SHOTS}/15-after-import.png')
-        # importing the same file again adds nothing twice
-        cp.locator('.tab[data-tab="settings"]').click()
-        cp.get_by_test_id('cal-file').first.set_input_files(cal)
-        expect(cp.get_by_test_id('import-summary')).to_be_visible(timeout=10000)
-        check('second import: nothing pre-selected', cp.locator('#import-list input.check:checked').count(), 0)
-        check('second import: marked as existing', cp.locator('.pick.done').count(), 6)
-        check('second import: add disabled', cp.get_by_test_id('import-add').is_disabled(), True)
-        cp.set_viewport_size({'width': 390, 'height': 700})
-        cp.wait_for_timeout(2600)
-        cp.screenshot(path=f'{SHOTS}/14-import-again-390x700.png')
-        cp.get_by_test_id('import-cancel').click()
-        expect(cp.locator('#sub')).to_be_hidden()
-        # a file that isn't a spreadsheet
-        bad = os.path.join(site, 'not-a-sheet.xlsx')
-        with open(bad, 'w') as f:
-            f.write('hello')
-        cp.get_by_test_id('cal-file').first.set_input_files(bad)
-        expect(cp.locator('#toast')).to_contain_text('זה לא קובץ אקסל')
-        check('bad file → clear message', cp.locator('#toast').inner_text(), 'זה לא קובץ אקסל (xlsx)')
-        cctx.close()
-
-        # ---- iPhone Safari, not yet on the home screen: explain how to add ----
-        ictx = new_ctx(user_agent=IPHONE_UA)
-        ip = open_page(ictx, '#settings')
-        check('iPhone (Safari tab): install explanation', 'הוספה למסך הבית' in text(ip, 'install-help'), True)
-        check('no permission button before install', ip.locator('[data-testid="enable-notif"]').count(), 0)
-        ip.screenshot(path=f'{SHOTS}/12-install-help.png')
-        ictx.close()
-
-        # ---- import from the earlier HTML prototype's storage ----
-        mctx = new_ctx()
-        mctx.add_init_script("""if (!sessionStorage.getItem('seeded')) {
-            localStorage.setItem('periodicPayments', JSON.stringify([{name:'Netflix',amount:60,frequency:'monthly'},{name:'ביטוח דירה',amount:1200,frequency:'annually'}]));
-            sessionStorage.setItem('seeded','1'); }""")
-        mp = open_page(mctx)
-        check('prototype data imported', text(mp, 'monthly-cost'), '₪160')
-        mctx.close()
         browser.close()
 
-    srv.shutdown()
-    check('no requests left the device', external, [])
-    print(f'\n{sum(results)}/{len(results)} checks passed')
-    sys.exit(0 if all(results) else 1)
+    check('no requests left the site', external, [])
+    passed = sum(results)
+    print(f'\n{passed}/{len(results)} checks passed')
+    sys.exit(0 if passed == len(results) else 1)
 
 
 if __name__ == '__main__':

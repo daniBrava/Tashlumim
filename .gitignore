@@ -4,3 +4,4 @@ screenshots/
 .wrangler/
 *.zip
 __pycache__/
+.dev.vars

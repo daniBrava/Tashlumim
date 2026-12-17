@@ -1,5 +1,6 @@
 /* Service worker — build __BUILD__ */
-const CACHE = 'fixed-costs';
+// A new cache name: the old app's 'fixed-costs' cache is deleted on activate.
+const CACHE = 'wedding-v1';
 const STATIC = ['/manifest.webmanifest', '/icons/icon-192.png', '/icons/icon-512.png', '/icons/apple-touch-icon.png'];
 const NAV_TIMEOUT = 4000;
 
@@ -88,12 +89,12 @@ self.addEventListener('notificationclick', (event) => {
   );
 });
 
-// Ready for a push server later: show whatever it sends.
+// Ready for a Web Push server later: show whatever it sends.
 self.addEventListener('push', (event) => {
   let data = {};
   try { data = event.data ? event.data.json() : {}; } catch (e) { data = { body: event.data && event.data.text() }; }
   event.waitUntil(
-    self.registration.showNotification(data.title || 'קבועים', {
+    self.registration.showNotification(data.title || 'החתונה שלנו', {
       body: data.body || '', lang: 'he', dir: 'rtl', icon: '/icons/icon-192.png', data: { url: data.url || '/' },
     }),
   );

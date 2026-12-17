@@ -1,6 +1,6 @@
 {
-  "name": "fixed-costs-pwa",
-  "version": "2.0.0",
+  "name": "wedding-progress-pwa",
+  "version": "3.0.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -17,8 +17,5 @@
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
     "wrangler": "^4.166.0"
-  },
-  "dependencies": {
-    "fflate": "^0.8.3"
   }
 }

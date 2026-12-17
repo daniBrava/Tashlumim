@@ -1,98 +1,73 @@
-// On-device storage (localStorage). Same key as the earlier Expo build, so data entered there
-// in this browser carries over; the HTML prototype's key is imported once and left in place.
-import { Payment } from './schedule';
-import { migrateLegacy, normalizePayment } from './model';
+// On-device storage (localStorage), all keys under the "wedding:" prefix.
+import type { Data } from './notion';
+import type { QueuedChange } from './stats';
 
-export const KEY = 'fixedPayments:v2';
-export const LEGACY_KEY = 'periodicPayments';
-const THEME_KEY = 'fixedPayments:theme';
-const NOTIFIED_KEY = 'fixedPayments:notified';
-const SAVED_AT_KEY = 'fixedPayments:savedAt';
+const P = 'wedding:';
+const K = {
+  data: `${P}data`, queue: `${P}queue`, code: `${P}code`, theme: `${P}theme`, notified: `${P}notified`, migrated: `${P}migrated`,
+};
+export const DATA_KEY = K.data;
+export const QUEUE_KEY = K.queue;
 
 export type Theme = 'device' | 'light' | 'dark';
 
 function get(key: string): string | null {
-  try {
-    return localStorage.getItem(key);
-  } catch {
-    return null;
-  }
+  try { return localStorage.getItem(key); } catch { return null; }
 }
-
 function set(key: string, value: string): boolean {
-  try {
-    localStorage.setItem(key, value);
-    return true;
-  } catch {
-    return false;
-  }
+  try { localStorage.setItem(key, value); return true; } catch { return false; }
+}
+function del(key: string) {
+  try { localStorage.removeItem(key); } catch { /* ignore */ }
+}
+function readJSON<T>(key: string, fallback: T): T {
+  const raw = get(key);
+  if (!raw) return fallback;
+  try { return JSON.parse(raw) as T; } catch { return fallback; }
 }
 
-export function parseStored(raw: string): Payment[] | null {
+/**
+ * First run after replacing the old "קבועים" app at the same address: drop its data.
+ * Returns true when this run did the cleanup (the caller then clears the badge and old notifications).
+ */
+export function migrateFromOldApp(): boolean {
+  if (get(K.migrated)) return false;
   try {
-    const parsed = JSON.parse(raw);
-    const list = Array.isArray(parsed) ? parsed : parsed?.payments;
-    if (!Array.isArray(list)) return null;
-    return list.map(normalizePayment).filter((p): p is Payment => p !== null);
-  } catch {
-    return null;
-  }
-}
-
-export function loadPayments(): Payment[] {
-  const raw = get(KEY);
-  if (raw != null) {
-    const list = parseStored(raw);
-    if (list) return list;
-    set(`${KEY}:unreadable-${Date.now()}`, raw); // keep it aside, never overwrite silently
-    return [];
-  }
-  const legacy = get(LEGACY_KEY);
-  if (legacy != null) {
-    try {
-      const migrated = migrateLegacy(JSON.parse(legacy));
-      if (migrated.length) savePayments(migrated);
-      return migrated;
-    } catch {
-      return [];
+    const old: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && (k.startsWith('fixedPayments:') || k === 'periodicPayments')) old.push(k);
     }
-  }
-  return [];
+    old.forEach(del);
+  } catch { /* storage unavailable */ }
+  set(K.migrated, new Date().toISOString());
+  return true;
 }
 
-export function serialize(payments: Payment[]): string {
-  return JSON.stringify({ version: 2, payments });
-}
+export const loadData = (): Data | null => {
+  const d = readJSON<Data | null>(K.data, null);
+  return d && Array.isArray(d.tasks) && Array.isArray(d.vendors) ? d : null;
+};
+export const saveData = (d: Data) => set(K.data, JSON.stringify(d));
 
-export function savePayments(payments: Payment[]): boolean {
-  const ok = set(KEY, serialize(payments));
-  if (ok) set(SAVED_AT_KEY, String(Date.now()));
-  return ok;
-}
+export const loadQueue = (): QueuedChange[] => {
+  const q = readJSON<QueuedChange[]>(K.queue, []);
+  return Array.isArray(q) ? q.filter((x) => x && x.id && x.taskId && x.status) : [];
+};
+export const saveQueue = (q: QueuedChange[]) => set(K.queue, JSON.stringify(q));
 
-export function savedAt(): number | null {
-  const v = Number(get(SAVED_AT_KEY));
-  return v > 0 ? v : null;
-}
+export const loadCode = () => get(K.code) ?? '';
+export const saveCode = (c: string) => (c ? set(K.code, c) : (del(K.code), true));
 
 export function loadTheme(): Theme {
-  const t = get(THEME_KEY);
+  const t = get(K.theme);
   return t === 'light' || t === 'dark' ? t : 'device';
 }
+export const saveTheme = (t: Theme) => set(K.theme, t);
 
-export function saveTheme(t: Theme) {
-  set(THEME_KEY, t);
-}
+export const loadNotified = () => readJSON<Record<string, string>>(K.notified, {});
+export const saveNotified = (m: Record<string, string>) => set(K.notified, JSON.stringify(m));
 
-/** Reminder keys already shown, with the day they were shown (pruned after 60 days). */
-export function loadNotified(): Record<string, string> {
-  try {
-    return JSON.parse(get(NOTIFIED_KEY) || '{}') || {};
-  } catch {
-    return {};
-  }
-}
-
-export function saveNotified(map: Record<string, string>) {
-  set(NOTIFIED_KEY, JSON.stringify(map));
+export function newId(): string {
+  return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 }
