@@ -61,9 +61,9 @@ export function upNext(tasks: Task[], today: string, days = 30): Task[] {
   return sortOpen(tasks).filter((t) => t.priority === 'גבוהה' && t.deadline && t.deadline <= until);
 }
 
-/** Number on the app icon: open high-priority tasks due within a week (overdue included). */
+/** Number on the app icon: open tasks that are overdue or due today (any priority). */
 export function badgeCount(tasks: Task[], today: string): number {
-  return upNext(tasks, today, 7).length;
+  return tasks.filter((t) => isOpen(t) && t.deadline && t.deadline <= today).length;
 }
 
 export interface VendorSummary { signed: number; inTalks: number; total: number; paid: number; price: number }

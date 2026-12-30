@@ -412,13 +412,13 @@ function notificationsHTML(): string {
   const perm = Notification.permission;
   if (perm === 'granted') {
     return `<div class="group" data-testid="notif"><span class="status ok">תזכורות פעילות</span>
-      <p style="margin-top:8px">פעם ביום, כשפותחים את האפליקציה, מופיעה תזכורת אם יש משימה חשובה ב־${n(3)} הימים הקרובים. על האייקון מופיע מספר המשימות החשובות לשבוע הקרוב.</p>
+      <p style="margin-top:8px">פעם ביום, כשפותחים את האפליקציה, מופיעה תזכורת אם יש משימה חשובה ב־${n(3)} הימים הקרובים. המספר על האייקון הוא כמה משימות פתוחות עבר להן התאריך או שהן להיום.</p>
       <button class="btn btn-ghost" type="button" data-action="test-notif">תזכורת לדוגמה</button></div>`;
   }
   if (perm === 'denied') {
     return `<div class="group" data-testid="notif"><span class="status warn">התראות חסומות</span><p style="margin-top:8px">אפשר להפעיל אותן בהגדרות המכשיר › התראות › החתונה.</p></div>`;
   }
-  return `<div class="group" data-testid="notif"><p>תזכורת כשמשימה חשובה מתקרבת, ומספר על אייקון האפליקציה.</p>
+  return `<div class="group" data-testid="notif"><p>תזכורת כשמשימה חשובה מתקרבת, ועל האייקון מספר המשימות שעבר להן התאריך או שהן להיום.</p>
     <button class="btn btn-teal" type="button" data-action="enable-notif" data-testid="enable-notif">הפעלת תזכורות</button></div>`;
 }
 

@@ -330,7 +330,7 @@ def main():
         check('important done', text(page, 'stat-high'), '3 מתוך 15 משימות חשובות הושלמו')
         check('vendors signed', text(page, 'stat-vendors'), '2 ספקים סגורים · 1 בבדיקה')
         check('up next shows 5 + more', page.locator('[data-testid=up-next] .task-row').count(), 5)
-        check('badge = important open tasks this week', page.evaluate('window.__badge'), 3)
+        check('badge = open tasks overdue or due today', page.evaluate('window.__badge'), 2)
         check('sync line', text(page, 'sync').startswith('מעודכן מנושן'), True)
         check('numbers isolated LTR', page.eval_on_selector('[data-testid=days-left] bdi', 'e => e.dir'), 'ltr')
         check('tabular numbers', page.eval_on_selector('[data-testid=days-left] bdi', 'e => getComputedStyle(e).fontVariantNumeric'), 'tabular-nums')

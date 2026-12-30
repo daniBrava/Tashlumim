@@ -38,7 +38,7 @@ test('open tasks sorted by deadline, no date last, high priority first', () => {
   assert.deepEqual(list.map((t) => t.title), ['late', 'jan high', 'jan low', 'no date']);
 });
 
-test('up next and badge: high priority, open, within range, overdue included', () => {
+test('up next: high priority, open, within range, overdue included', () => {
   const tasks = [
     T({ title: 'overdue', priority: 'גבוהה', deadline: '2026-12-10' }),
     T({ title: 'in 5 days', priority: 'גבוהה', deadline: '2026-12-22' }),
@@ -48,7 +48,19 @@ test('up next and badge: high priority, open, within range, overdue included', (
     T({ title: 'done', priority: 'גבוהה', deadline: '2026-12-20', status: 'בוצע' }),
   ];
   assert.deepEqual(upNext(tasks, today).map((t) => t.title), ['overdue', 'in 5 days', 'in 20 days']);
-  assert.equal(badgeCount(tasks, today), 2);
+});
+
+test('badge: open tasks overdue or due today, any priority', () => {
+  const tasks = [
+    T({ title: 'overdue high', priority: 'גבוהה', deadline: '2026-12-10' }),
+    T({ title: 'overdue low', priority: 'נמוכה', deadline: '2026-12-01' }),
+    T({ title: 'today', priority: 'בינונית', deadline: today }),
+    T({ title: 'tomorrow', priority: 'גבוהה', deadline: '2026-12-18' }),
+    T({ title: 'overdue done', deadline: '2026-12-01', status: 'בוצע' }),
+    T({ title: 'overdue n/a', deadline: '2026-12-01', status: 'לא רלוונטי' }),
+    T({ title: 'no date' }),
+  ];
+  assert.equal(badgeCount(tasks, today), 3);
 });
 
 test('vendor summary counts signed contracts and money', () => {
